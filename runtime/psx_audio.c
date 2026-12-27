@@ -1,0 +1,580 @@
+#include "psx_audio.h"
+#include "psx_runtime.h"
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+#include <windows.h>
+#include <mmsystem.h>
+#elif defined(PSX_USE_SDL)
+#include <SDL.h>
+#endif
+#include <stdlib.h>
+#include <string.h>
+
+#define SPU_RAM_SIZE       (512 * 1024)
+#define SPU_NUM_VOICES     24
+#define AUDIO_SAMPLE_RATE  44100
+#define AUDIO_FRAME_SAMPS  735  /* 44100 / 60 */
+#define WAVEOUT_NUM_BUFS   6
+#define XA_RING_CAP        (65536) /* stereo frames */
+
+typedef struct {
+    int16_t  vol_l;
+    int16_t  vol_r;
+    uint16_t pitch;
+    uint16_t start_addr;  /* / 8 */
+    uint16_t adsr_lo;
+    uint16_t adsr_hi;
+    uint16_t curr_env;
+    uint16_t repeat_addr; /* / 8 */
+
+    int      active;
+    int      releasing;
+    uint32_t cur_addr;    /* byte offset in SPU RAM */
+    uint32_t loop_addr;   /* byte offset in SPU RAM */
+    uint32_t frac;        /* 12-bit fixed point sample index within 28-sample block */
+    int16_t  samples[28];
+    int32_t  old1, old2;
+    int      block_loaded;
+    int      block_flags;
+    float    env_gain;
+} SpuVoice;
+
+static uint8_t  g_spu_ram[SPU_RAM_SIZE];
+static SpuVoice g_voices[SPU_NUM_VOICES];
+static uint16_t g_spu_regs[256]; /* 0x1F801C00..0x1F801DFF (halfword indexed) */
+static uint32_t g_spu_tx_addr = 0;
+static uint16_t g_spu_cnt = 0;
+static int16_t  g_main_vol_l = 0x3FFF;
+static int16_t  g_main_vol_r = 0x3FFF;
+static int16_t  g_cd_vol_l   = 0x3FFF;
+static int16_t  g_cd_vol_r   = 0x3FFF;
+static uint32_t g_endx = 0;
+
+/* DMA4 (SPU) registers */
+static uint32_t g_dma4_madr = 0;
+static uint32_t g_dma4_bcr  = 0;
+
+/* CD-XA state */
+static FILE    *g_xa_iso = NULL;
+static uint8_t  g_cd_mode = 0;
+static uint8_t  g_xa_file = 1;
+static uint8_t  g_xa_chan = 0;
+static int      g_xa_playing = 0;
+static uint32_t g_xa_lba = 0;
+static int32_t  g_xa_prev[2][2]; /* [ch][0..1] */
+static int16_t  g_xa_ring[XA_RING_CAP * 2];
+static uint32_t g_xa_rpos = 0;
+static uint32_t g_xa_wpos = 0;
+static uint32_t g_xa_src_rate = 37800;
+static uint32_t g_xa_resamp_acc = 0;
+static int16_t  g_xa_last_l = 0, g_xa_last_r = 0;
+
+/* Output & stats */
+static int      g_audio_headless = 1;
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+static HWAVEOUT g_hwo = NULL;
+static WAVEHDR  g_whdr[WAVEOUT_NUM_BUFS];
+static int16_t  g_wbuf[WAVEOUT_NUM_BUFS][AUDIO_FRAME_SAMPS * 2];
+static int      g_wbuf_idx = 0;
+#elif defined(PSX_USE_SDL)
+static SDL_AudioDeviceID g_sdl_adev = 0;
+static int16_t  g_wbuf[1][AUDIO_FRAME_SAMPS * 2];
+#else
+static int16_t  g_wbuf[1][AUDIO_FRAME_SAMPS * 2];
+#endif
+static FILE    *g_wav_file = NULL;
+static uint32_t g_wav_data_bytes = 0;
+
+static uint32_t g_stat_dma4_bytes = 0;
+static uint32_t g_stat_fifo_bytes = 0;
+static uint32_t g_stat_kon_count  = 0;
+static uint32_t g_stat_xa_sectors = 0;
+static uint32_t g_stat_nonzero_spu = 0;
+static uint32_t g_stat_nonzero_xa  = 0;
+
+static const int32_t k_adpcm_f0[5] = { 0, 60, 115, 98, 122 };
+static const int32_t k_adpcm_f1[5] = { 0,  0, -52, -55, -60 };
+
+static inline int16_t clamp16(int32_t v) {
+    if (v > 32767) return 32767;
+    if (v < -32768) return -32768;
+    return (int16_t)v;
+}
+
+static void spu_decode_block(SpuVoice *v) {
+    uint32_t addr = v->cur_addr & (SPU_RAM_SIZE - 16u);
+    uint8_t shift_filt = g_spu_ram[addr];
+    uint8_t flags = g_spu_ram[addr + 1];
+    int shift = shift_filt & 0x0F;
+    int filt  = (shift_filt >> 4) & 0x07;
+    if (shift > 12) shift = 9;
+    if (filt > 4) filt = 0;
+
+    if (flags & 0x04) {
+        v->loop_addr = addr;
+    }
+    v->block_flags = flags;
+
+    int32_t f0 = k_adpcm_f0[filt];
+    int32_t f1 = k_adpcm_f1[filt];
+    int32_t s1 = v->old1;
+    int32_t s2 = v->old2;
+
+    for (int i = 0; i < 14; i++) {
+        uint8_t b = g_spu_ram[addr + 2 + i];
+        for (int n = 0; n < 2; n++) {
+            int32_t nib = (n == 0) ? (int32_t)(b & 0x0F) : (int32_t)(b >> 4);
+            if (nib & 8) nib -= 16;
+            int32_t samp = (nib << 12) >> shift;
+            samp += (s1 * f0 + s2 * f1 + 32) >> 6;
+            samp = clamp16(samp);
+            v->samples[i * 2 + n] = (int16_t)samp;
+            s2 = s1;
+            s1 = samp;
+        }
+    }
+    v->old1 = s1;
+    v->old2 = s2;
+    v->block_loaded = 1;
+}
+
+static void spu_key_on(uint32_t mask) {
+    for (int i = 0; i < SPU_NUM_VOICES; i++) {
+        if (mask & (1u << i)) {
+            SpuVoice *v = &g_voices[i];
+            v->cur_addr = ((uint32_t)v->start_addr << 3) & (SPU_RAM_SIZE - 16u);
+            v->loop_addr = ((uint32_t)v->repeat_addr << 3) & (SPU_RAM_SIZE - 16u);
+            v->frac = 0;
+            v->old1 = 0;
+            v->old2 = 0;
+            v->block_loaded = 0;
+            v->block_flags = 0;
+            v->active = 1;
+            v->releasing = 0;
+            v->env_gain = 1.0f;
+            g_endx &= ~(1u << i);
+            g_stat_kon_count++;
+        }
+    }
+}
+
+static void spu_key_off(uint32_t mask) {
+    for (int i = 0; i < SPU_NUM_VOICES; i++) {
+        if (mask & (1u << i)) {
+            g_voices[i].releasing = 1;
+        }
+    }
+}
+
+uint16_t psx_spu_r16(uint32_t p) {
+    uint32_t off = (p - 0x1F801C00u) >> 1;
+    if (off >= 256u) return 0;
+    if (p == 0x1F801DAEu) return (uint16_t)(g_spu_cnt & 0x3Fu); /* SPUSTAT ready */
+    if (p == 0x1F801DAAu) return g_spu_cnt;
+    if (p == 0x1F801D9Cu) return (uint16_t)(g_endx & 0xFFFFu);
+    if (p == 0x1F801D9Eu) return (uint16_t)(g_endx >> 16);
+    if (p < 0x1F801D80u) {
+        int vi = (int)((p - 0x1F801C00u) >> 4);
+        uint32_t r = (p - 0x1F801C00u) & 0x0Fu;
+        if (vi < SPU_NUM_VOICES && r == 0x0Cu) {
+            return g_voices[vi].active ? (uint16_t)(g_voices[vi].env_gain * 32767.0f) : 0u;
+        }
+    }
+    return g_spu_regs[off];
+}
+
+void psx_spu_w16(uint32_t p, uint16_t val) {
+    uint32_t off = (p - 0x1F801C00u) >> 1;
+    if (off >= 256u) return;
+    g_spu_regs[off] = val;
+
+    if (p < 0x1F801D80u) {
+        int vi = (int)((p - 0x1F801C00u) >> 4);
+        uint32_t r = (p - 0x1F801C00u) & 0x0Fu;
+        if (vi < SPU_NUM_VOICES) {
+            SpuVoice *v = &g_voices[vi];
+            switch (r) {
+                case 0x00: v->vol_l       = (int16_t)val; break;
+                case 0x02: v->vol_r       = (int16_t)val; break;
+                case 0x04: v->pitch       = val; break;
+                case 0x06: v->start_addr  = val; break;
+                case 0x08: v->adsr_lo     = val; break;
+                case 0x0A: v->adsr_hi     = val; break;
+                case 0x0C: v->curr_env    = val; break;
+                case 0x0E: v->repeat_addr = val; v->loop_addr = ((uint32_t)val << 3) & (SPU_RAM_SIZE - 16u); break;
+            }
+        }
+        return;
+    }
+
+    switch (p) {
+        case 0x1F801D80u: g_main_vol_l = (int16_t)val; break;
+        case 0x1F801D82u: g_main_vol_r = (int16_t)val; break;
+        case 0x1F801D88u: spu_key_on((uint32_t)val); break;
+        case 0x1F801D8Au: spu_key_on(((uint32_t)val & 0xFFu) << 16); break;
+        case 0x1F801D8Cu: spu_key_off((uint32_t)val); break;
+        case 0x1F801D8Eu: spu_key_off(((uint32_t)val & 0xFFu) << 16); break;
+        case 0x1F801DA6u: g_spu_tx_addr = ((uint32_t)val << 3) & (SPU_RAM_SIZE - 1u); break;
+        case 0x1F801DA8u:
+            g_spu_ram[g_spu_tx_addr & (SPU_RAM_SIZE - 1u)] = (uint8_t)(val & 0xFFu);
+            g_spu_ram[(g_spu_tx_addr + 1u) & (SPU_RAM_SIZE - 1u)] = (uint8_t)(val >> 8);
+            g_spu_tx_addr = (g_spu_tx_addr + 2u) & (SPU_RAM_SIZE - 1u);
+            g_stat_fifo_bytes += 2u;
+            break;
+        case 0x1F801DAAu: g_spu_cnt = val; break;
+        case 0x1F801DB0u: g_cd_vol_l = (int16_t)val; break;
+        case 0x1F801DB2u: g_cd_vol_r = (int16_t)val; break;
+    }
+}
+
+void psx_spu_dma4_w32(PsxCpu *cpu, uint32_t p, uint32_t val) {
+    if (p == 0x1F8010C0u) { g_dma4_madr = val; return; }
+    if (p == 0x1F8010C4u) { g_dma4_bcr  = val; return; }
+    if (p == 0x1F8010C8u) {
+        if ((val & 0x01000000u) == 0) return; /* Not started */
+        uint32_t bs = g_dma4_bcr & 0xFFFFu;
+        uint32_t ba = (g_dma4_bcr >> 16) & 0xFFFFu;
+        if (ba == 0) ba = 1;
+        uint32_t bytes = bs * ba * 4u;
+        if (bytes > SPU_RAM_SIZE) bytes = SPU_RAM_SIZE;
+        uint32_t ram_addr = g_dma4_madr & PSX_RAM_MASK;
+        int to_spu = (val & 1u) != 0;
+        if (to_spu) {
+            for (uint32_t i = 0; i < bytes; i++) {
+                g_spu_ram[g_spu_tx_addr & (SPU_RAM_SIZE - 1u)] = cpu->ram[(ram_addr + i) & PSX_RAM_MASK];
+                g_spu_tx_addr = (g_spu_tx_addr + 1u) & (SPU_RAM_SIZE - 1u);
+            }
+            g_stat_dma4_bytes += bytes;
+        } else {
+            for (uint32_t i = 0; i < bytes; i++) {
+                cpu->ram[(ram_addr + i) & PSX_RAM_MASK] = g_spu_ram[g_spu_tx_addr & (SPU_RAM_SIZE - 1u)];
+                g_spu_tx_addr = (g_spu_tx_addr + 1u) & (SPU_RAM_SIZE - 1u);
+            }
+        }
+    }
+}
+
+/* ---- CD-XA ADPCM Streaming Decoder ---- */
+
+void psx_audio_set_iso(FILE *iso_file) { g_xa_iso = iso_file; }
+void psx_xa_set_mode(uint8_t mode) { g_cd_mode = mode; }
+int  psx_xa_is_mode_enabled(void) { return (g_cd_mode & 0x40u) != 0; }
+
+void psx_xa_set_filter(uint8_t file, uint8_t chan) {
+    g_xa_file = file;
+    g_xa_chan = chan;
+}
+
+void psx_xa_start(uint32_t start_lba) {
+    g_xa_lba = start_lba;
+    g_xa_playing = 1;
+    g_xa_rpos = g_xa_wpos = 0;
+    memset(g_xa_prev, 0, sizeof(g_xa_prev));
+    g_xa_resamp_acc = 0;
+    printf("[PSX-XA] Start stream LBA=%u (mode=0x%02X file=%u ch=%u)\n",
+           start_lba, g_cd_mode, g_xa_file, g_xa_chan);
+    fflush(stdout);
+}
+
+void psx_xa_stop(void) {
+    g_xa_playing = 0;
+}
+
+uint32_t psx_xa_get_lba(void) {
+    return g_xa_lba;
+}
+
+static void xa_push_sample(int16_t l, int16_t r) {
+    uint32_t next = (g_xa_wpos + 1u) & (XA_RING_CAP - 1u);
+    if (next == g_xa_rpos) return;
+    g_xa_ring[g_xa_wpos * 2 + 0] = l;
+    g_xa_ring[g_xa_wpos * 2 + 1] = r;
+    g_xa_wpos = next;
+}
+
+static uint32_t xa_ring_avail(void) {
+    return (g_xa_wpos - g_xa_rpos) & (XA_RING_CAP - 1u);
+}
+
+static void xa_decode_sector(const uint8_t *sec2352) {
+    uint8_t coding = sec2352[19];
+    int stereo = (coding & 0x01) != 0;
+    int rate   = (coding & 0x04) ? 18900 : 37800;
+    int bits8  = (coding & 0x10) != 0;
+    g_xa_src_rate = (uint32_t)rate;
+    if (bits8) return; /* Soul Blade XA uses 4-bit ADPCM */
+
+    const uint8_t *data = sec2352 + 24;
+    for (int sg = 0; sg < 18; sg++) {
+        const uint8_t *grp = data + sg * 128;
+        int16_t block[8][28];
+        for (int blk = 0; blk < 8; blk++) {
+            uint8_t param = grp[4 + blk];
+            int shift = 12 - (param & 0x0F);
+            if (shift < 0) shift = 0;
+            int filt = (param >> 4) & 0x03;
+            int ch = stereo ? (blk & 1) : 0;
+            int32_t f0 = k_adpcm_f0[filt];
+            int32_t f1 = k_adpcm_f1[filt];
+            int32_t s1 = g_xa_prev[ch][0];
+            int32_t s2 = g_xa_prev[ch][1];
+
+            for (int i = 0; i < 28; i++) {
+                uint8_t b = grp[16 + i * 4 + (blk >> 1)];
+                int32_t nib = (blk & 1) ? (int32_t)(b >> 4) : (int32_t)(b & 0x0F);
+                if (nib & 8) nib -= 16;
+                int32_t samp = (nib << shift) + ((s1 * f0 + s2 * f1 + 32) >> 6);
+                samp = clamp16(samp);
+                block[blk][i] = (int16_t)samp;
+                s2 = s1;
+                s1 = samp;
+            }
+            g_xa_prev[ch][0] = s1;
+            g_xa_prev[ch][1] = s2;
+        }
+        if (stereo) {
+            for (int p = 0; p < 4; p++) {
+                for (int i = 0; i < 28; i++) {
+                    xa_push_sample(block[p * 2][i], block[p * 2 + 1][i]);
+                }
+            }
+        } else {
+            for (int p = 0; p < 8; p++) {
+                for (int i = 0; i < 28; i++) {
+                    xa_push_sample(block[p][i], block[p][i]);
+                }
+            }
+        }
+    }
+    g_stat_xa_sectors++;
+}
+
+static void xa_refill(void) {
+    if (!g_xa_playing || !g_xa_iso) return;
+    int scanned = 0;
+    uint8_t raw[2352];
+    while (xa_ring_avail() < 2048u && scanned < 32) {
+        if (fseek(g_xa_iso, (long)((uint64_t)g_xa_lba * 2352u), SEEK_SET) != 0 ||
+            fread(raw, 1, 2352, g_xa_iso) != 2352) {
+            g_xa_playing = 0;
+            break;
+        }
+        g_xa_lba++;
+        scanned++;
+        uint8_t fnum = raw[16], cnum = raw[17], sm = raw[18];
+        int match = ((sm & 0x64u) == 0x64u);
+        if (match && (g_cd_mode & 0x08u)) {
+            if (fnum != g_xa_file || cnum != g_xa_chan) match = 0;
+        }
+        if (match) {
+            xa_decode_sector(raw);
+        }
+        if (sm & 0x80u) { /* EOF */
+            g_xa_playing = 0;
+            break;
+        }
+    }
+}
+
+/* ---- Mix + WAV / waveOut ---- */
+
+static void write_wav_header(FILE *f, uint32_t data_bytes) {
+    uint32_t riff_sz = 36u + data_bytes;
+    uint32_t fmt_sz = 16u;
+    uint16_t audio_fmt = 1u, channels = 2u, block_align = 4u, bps = 16u;
+    uint32_t rate = AUDIO_SAMPLE_RATE, byte_rate = AUDIO_SAMPLE_RATE * 4u;
+    fseek(f, 0, SEEK_SET);
+    fwrite("RIFF", 1, 4, f); fwrite(&riff_sz, 4, 1, f); fwrite("WAVE", 1, 4, f);
+    fwrite("fmt ", 1, 4, f); fwrite(&fmt_sz, 4, 1, f); fwrite(&audio_fmt, 2, 1, f);
+    fwrite(&channels, 2, 1, f); fwrite(&rate, 4, 1, f); fwrite(&byte_rate, 4, 1, f);
+    fwrite(&block_align, 2, 1, f); fwrite(&bps, 2, 1, f);
+    fwrite("data", 1, 4, f); fwrite(&data_bytes, 4, 1, f);
+}
+
+void psx_audio_init(int headless, const char *wav_path) {
+    memset(g_spu_ram, 0, sizeof(g_spu_ram));
+    memset(g_voices, 0, sizeof(g_voices));
+    memset(g_spu_regs, 0, sizeof(g_spu_regs));
+    g_spu_tx_addr = 0;
+    g_spu_cnt = 0;
+    g_main_vol_l = g_main_vol_r = 0x3FFF;
+    g_cd_vol_l   = g_cd_vol_r   = 0x3FFF;
+    g_endx = 0;
+    g_xa_playing = 0;
+    g_audio_headless = headless;
+
+    if (wav_path && wav_path[0]) {
+        g_wav_file = fopen(wav_path, "wb");
+        if (g_wav_file) {
+            g_wav_data_bytes = 0;
+            write_wav_header(g_wav_file, 0);
+        }
+    }
+    if (!headless) {
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+        WAVEFORMATEX wfx = {0};
+        wfx.wFormatTag      = WAVE_FORMAT_PCM;
+        wfx.nChannels       = 2;
+        wfx.nSamplesPerSec  = AUDIO_SAMPLE_RATE;
+        wfx.wBitsPerSample  = 16;
+        wfx.nBlockAlign     = 4;
+        wfx.nAvgBytesPerSec = AUDIO_SAMPLE_RATE * 4;
+        if (waveOutOpen(&g_hwo, WAVE_MAPPER, &wfx, 0, 0, CALLBACK_NULL) == MMSYSERR_NOERROR) {
+            memset(g_whdr, 0, sizeof(g_whdr));
+            memset(g_wbuf, 0, sizeof(g_wbuf));
+            for (int i = 0; i < WAVEOUT_NUM_BUFS; i++) {
+                g_whdr[i].lpData = (LPSTR)g_wbuf[i];
+                g_whdr[i].dwBufferLength = sizeof(g_wbuf[i]);
+                waveOutPrepareHeader(g_hwo, &g_whdr[i], sizeof(WAVEHDR));
+                g_whdr[i].dwFlags |= WHDR_DONE;
+            }
+            printf("[PSX-AUDIO] Win32 waveOut opened (44100 Hz 16-bit stereo)\n");
+            fflush(stdout);
+        } else {
+            g_hwo = NULL;
+        }
+#elif defined(PSX_USE_SDL)
+        SDL_AudioSpec want, have;
+        memset(&want, 0, sizeof(want));
+        want.freq = AUDIO_SAMPLE_RATE;
+        want.format = AUDIO_S16SYS;
+        want.channels = 2;
+        want.samples = 1024;
+        if (SDL_WasInit(SDL_INIT_AUDIO) == 0) SDL_InitSubSystem(SDL_INIT_AUDIO);
+        g_sdl_adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+        if (g_sdl_adev != 0) {
+            SDL_PauseAudioDevice(g_sdl_adev, 0);
+            printf("[PSX-AUDIO] SDL2 audio opened (%d Hz %d-ch)\n", have.freq, have.channels);
+            fflush(stdout);
+        }
+#endif
+    }
+}
+
+void psx_audio_shutdown(void) {
+    if (g_wav_file) {
+        write_wav_header(g_wav_file, g_wav_data_bytes);
+        fclose(g_wav_file);
+        g_wav_file = NULL;
+    }
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+    if (g_hwo) {
+        waveOutReset(g_hwo);
+        for (int i = 0; i < WAVEOUT_NUM_BUFS; i++) {
+            waveOutUnprepareHeader(g_hwo, &g_whdr[i], sizeof(WAVEHDR));
+        }
+        waveOutClose(g_hwo);
+        g_hwo = NULL;
+    }
+#elif defined(PSX_USE_SDL)
+    if (g_sdl_adev != 0) {
+        SDL_CloseAudioDevice(g_sdl_adev);
+        g_sdl_adev = 0;
+    }
+#endif
+    printf("[PSX-AUDIO] Stats: DMA4=%u B, FIFO=%u B, KON=%u, XA_secs=%u, nonZero(SPU=%u, XA=%u)\n",
+           g_stat_dma4_bytes, g_stat_fifo_bytes, g_stat_kon_count,
+           g_stat_xa_sectors, g_stat_nonzero_spu, g_stat_nonzero_xa);
+    fflush(stdout);
+}
+
+void psx_audio_step_frame(void) {
+    xa_refill();
+
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+    int16_t *out = g_wbuf[g_wbuf_idx];
+    if (g_hwo && !(g_whdr[g_wbuf_idx].dwFlags & WHDR_DONE)) {
+        int16_t scratch[AUDIO_FRAME_SAMPS * 2];
+        out = scratch;
+    }
+#else
+    int16_t *out = g_wbuf[0];
+#endif
+
+    int32_t mvl = (g_main_vol_l & 0x8000) ? 0x3FFF : (int32_t)(int16_t)(g_main_vol_l << 1);
+    int32_t mvr = (g_main_vol_r & 0x8000) ? 0x3FFF : (int32_t)(int16_t)(g_main_vol_r << 1);
+    if (mvl == 0 && mvr == 0) { mvl = mvr = 0x3FFF; }
+
+    for (int s = 0; s < AUDIO_FRAME_SAMPS; s++) {
+        int32_t mix_l = 0, mix_r = 0;
+
+        /* Mix 24 SPU voices */
+        for (int vi = 0; vi < SPU_NUM_VOICES; vi++) {
+            SpuVoice *v = &g_voices[vi];
+            if (!v->active) continue;
+            if (!v->block_loaded) spu_decode_block(v);
+
+            uint32_t idx = v->frac >> 12;
+            int32_t samp = v->samples[idx < 28u ? idx : 27u];
+            if (v->releasing) {
+                v->env_gain *= 0.992f;
+                if (v->env_gain < 0.002f) { v->active = 0; continue; }
+            }
+            int32_t scaled = (int32_t)(samp * v->env_gain);
+            int32_t vl = (v->vol_l & 0x8000) ? 0x3FFF : (int32_t)(int16_t)(v->vol_l << 1);
+            int32_t vr = (v->vol_r & 0x8000) ? 0x3FFF : (int32_t)(int16_t)(v->vol_r << 1);
+            mix_l += (scaled * vl) >> 16;
+            mix_r += (scaled * vr) >> 16;
+
+            uint32_t step = v->pitch ? v->pitch : 0x1000u;
+            if (step > 0x4000u) step = 0x4000u;
+            v->frac += step;
+            while (v->frac >= (28u << 12)) {
+                v->frac -= (28u << 12);
+                v->block_loaded = 0;
+                if (v->block_flags & 0x01) { /* Loop end */
+                    g_endx |= (1u << vi);
+                    if (v->block_flags & 0x02) {
+                        v->cur_addr = v->loop_addr;
+                    } else {
+                        v->active = 0;
+                        break;
+                    }
+                } else {
+                    v->cur_addr = (v->cur_addr + 16u) & (SPU_RAM_SIZE - 16u);
+                }
+            }
+        }
+        if (mix_l != 0 || mix_r != 0) g_stat_nonzero_spu++;
+
+        /* Mix CD-XA resampled to 44100 Hz */
+        int32_t xa_l = 0, xa_r = 0;
+        if (g_xa_playing || xa_ring_avail() > 0) {
+            g_xa_resamp_acc += g_xa_src_rate;
+            while (g_xa_resamp_acc >= AUDIO_SAMPLE_RATE) {
+                g_xa_resamp_acc -= AUDIO_SAMPLE_RATE;
+                if (g_xa_rpos != g_xa_wpos) {
+                    g_xa_last_l = g_xa_ring[g_xa_rpos * 2 + 0];
+                    g_xa_last_r = g_xa_ring[g_xa_rpos * 2 + 1];
+                    g_xa_rpos = (g_xa_rpos + 1u) & (XA_RING_CAP - 1u);
+                } else {
+                    g_xa_last_l = g_xa_last_r = 0;
+                }
+            }
+            xa_l = ((int32_t)g_xa_last_l * g_cd_vol_l) >> 15;
+            xa_r = ((int32_t)g_xa_last_r * g_cd_vol_r) >> 15;
+            if (xa_l != 0 || xa_r != 0) g_stat_nonzero_xa++;
+        }
+
+        /* -3 dB master headroom (3/4) to prevent SPU+XA clipping */
+        int32_t fl = ((((mix_l * mvl) >> 15) + xa_l) * 3) >> 2;
+        int32_t fr = ((((mix_r * mvr) >> 15) + xa_r) * 3) >> 2;
+        out[s * 2 + 0] = clamp16(fl);
+        out[s * 2 + 1] = clamp16(fr);
+    }
+
+    if (g_wav_file) {
+        fwrite(out, 1, AUDIO_FRAME_SAMPS * 4, g_wav_file);
+        g_wav_data_bytes += AUDIO_FRAME_SAMPS * 4;
+    }
+#if defined(_WIN32) && !defined(PSX_USE_SDL)
+    if (g_hwo && out == g_wbuf[g_wbuf_idx]) {
+        g_whdr[g_wbuf_idx].dwFlags &= ~WHDR_DONE;
+        waveOutWrite(g_hwo, &g_whdr[g_wbuf_idx], sizeof(WAVEHDR));
+        g_wbuf_idx = (g_wbuf_idx + 1) % WAVEOUT_NUM_BUFS;
+    }
+#elif defined(PSX_USE_SDL)
+    if (g_sdl_adev != 0 && SDL_GetQueuedAudioSize(g_sdl_adev) < (AUDIO_SAMPLE_RATE * 4) / 10) {
+        SDL_QueueAudio(g_sdl_adev, out, AUDIO_FRAME_SAMPS * 4);
+    }
+#endif
+}

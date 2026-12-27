@@ -1,0 +1,28 @@
+# Never commit game data or anything derived from it (AGENTS.md rule 6)
+generated/
+extracted/
+assets/
+build/
+build-*/
+*.exe
+*.EXE
+*.o
+*.so
+*.apk
+*.idsig
+*.bin
+*.img
+*.cue
+*.iso
+*.mcd
+*.wav
+*.ppm
+*.zip
+*.7z
+*.keystore
+*.jks
+__pycache__/
+# Our own launcher icons are the only images kept
+*.png
+*.bmp
+!android/res/**/*.png
