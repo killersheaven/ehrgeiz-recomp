@@ -1,0 +1,39 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Ehrgeiz: God Bless the Ring",
+  "system": "PS1",
+  "type": "recomp",
+  "project": "KLRS-011",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "Android"
+  ],
+  "toolchain": [
+    "ps1_lifter",
+    "TinyCC (libtcc)",
+    "SDL2"
+  ],
+  "approach": "Bring-your-own static recompilation lifting MIPS R3000A game executables to C and compiling locally/on-device with TinyCC (libtcc) over a custom PS1 and Namco System 12 hardware runtime.",
+  "original": {
+    "region": "USA",
+    "serial": "SLUS-00809"
+  },
+  "maintainers": [
+    {
+      "name": "Killers' Heaven",
+      "link": "https://killersheaven.com"
+    }
+  ],
+  "links": [
+    {
+      "label": "Repository",
+      "url": "https://github.com/killersheaven/ehrgeiz-recomp"
+    },
+    {
+      "label": "Project Page",
+      "url": "https://killersheaven.com"
+    }
+  ],
+  "notes": "No game data is distributed. Requires your own Ehrgeiz PS1 disc image (SLUS-00809 USA or SLPS-01750 Japan) or Namco System 12 arcade ROM set (EG1/EG2/EG3). Supports original TOP00.EXE menu with multi-EXE LoadExec including Brand New Quest (RPG00.EXE) and optional Smooth 60 FPS frame interpolation."
+}
