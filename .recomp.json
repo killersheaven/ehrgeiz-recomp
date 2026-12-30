@@ -7,6 +7,7 @@
   "status": "released",
   "targets": [
     "Windows",
+    "Linux",
     "Android"
   ],
   "toolchain": [
@@ -14,11 +15,17 @@
     "TinyCC (libtcc)",
     "SDL2"
   ],
-  "approach": "Bring-your-own static recompilation lifting MIPS R3000A game executables to C and compiling locally/on-device with TinyCC (libtcc) over a custom PS1 and Namco System 12 hardware runtime.",
-  "original": {
-    "region": "USA",
-    "serial": "SLUS-00809"
-  },
+  "approach": "Static recompilation of MIPS R3000A executables over a custom PlayStation and Namco System 12 runtime.",
+  "original": [
+    {
+      "serial": "SLUS-00809",
+      "region": "USA"
+    },
+    {
+      "serial": "SLPS-01750",
+      "region": "Japan"
+    }
+  ],
   "maintainers": [
     {
       "name": "Killers' Heaven",
@@ -35,5 +42,5 @@
       "url": "https://killersheaven.com"
     }
   ],
-  "notes": "No game data is distributed. Requires your own Ehrgeiz PS1 disc image (SLUS-00809 USA or SLPS-01750 Japan) or Namco System 12 arcade ROM set (EG1/EG2/EG3). Supports original TOP00.EXE menu with multi-EXE LoadExec including Brand New Quest (RPG00.EXE) and optional Smooth 60 FPS frame interpolation."
+  "notes": "Original game files required. PlayStation USA/Japan and arcade EG1/EG2/EG3 supported; Quest save/load tested on Windows and Android 13, Linux desktop gameplay unverified."
 }

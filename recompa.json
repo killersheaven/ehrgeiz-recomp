@@ -1,0 +1,27 @@
+{
+  "$schema": "https://recompa.app/schema/recompa.json",
+  "format": 1,
+  "kind": "port",
+  "name": "Ehrgeiz",
+  "game": "Ehrgeiz: God Bless the Ring",
+  "original_platform": "ps1",
+  "type": "recomp",
+  "description": "Play supported US and Japanese PlayStation editions and EG1, EG2 and EG3 arcade revisions of Ehrgeiz on Android. Original game files required.",
+  "genres": [
+    "fighting"
+  ],
+  "asset_pattern": "(?i)^Ehrgeiz-v[0-9][A-Za-z0-9.+-]*-android-arm64\\.apk$",
+  "assets": [
+    {
+      "id": "game",
+      "label": "Your own Ehrgeiz PlayStation disc image or prepared arcade files",
+      "accepted": [],
+      "manual": true,
+      "delivery": {
+        "mode": "shared_folder",
+        "path": "/sdcard/Android/data/com.killersheaven.ehrgeiz.byo/files/"
+      },
+      "instructions_md": "Open Ehrgeiz once so Android creates its app files folder. Put your US SLUS-00809 or Japanese SLPS-01750 .bin or .img disc image there or in a psx subfolder. For arcade, put arcade_eg3_main.exe, arcade_data.bin and the program file for your revision in an arcade subfolder: arcade_eg1_jpn.bin, arcade_eg2_v2.bin or arcade_eg3_usa.bin. Optional eg1vera.11s and eg1wave0.2 files provide arcade audio. Reopen Ehrgeiz and select your version. The arcade boot notice can take a while to clear. Access to Android/data may require a computer or ADB. Quest saves and loads inside Brand New Quest. USA and Japan keep separate virtual memory cards."
+    }
+  ]
+}

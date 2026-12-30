@@ -1,7 +1,3 @@
-# Third-party code in this repo
+# Third-party dependencies and notices
 
-- **SDL2 2.30.9** in `third_party/SDL2/` (zlib licence, `third_party/SDL2/LICENSE.txt`).
-  Upstream: https://github.com/libsdl-org/SDL/releases/tag/release-2.30.9.
-  Trimmed copy: `test/`, `visualtest/`, `Xcode*/`, `VisualC*/` and `android-project-ant/` removed; nothing else changed.
-  Used for the Linux and Android builds (window, sound, pads, touch) and its Java glue (`android-project/app/src/main/java/org/libsdl/app`) for the Android app.
-  Kept inside this repo so the build depends on no other project's folder.
+The legacy source snapshot expects SDL2 2.30.9 from its upstream project; the vendored source directory is not in this repository. The v0.1.0-alpha.1 runtime source snapshot uses SDL2, TinyCC (libtcc), DejaVu fonts, stb_truetype and Courier Prime. See the exact notices shipped in the release-source/v0.1.0-alpha.1 directory. The standalone build kit, dependency source correspondence and release licensing review are not complete. No proprietary game inputs, generated guest code or game data are supplied.
