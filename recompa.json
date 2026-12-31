@@ -21,7 +21,7 @@
         "mode": "shared_folder",
         "path": "/sdcard/Android/data/com.killersheaven.ehrgeiz.byo/files/"
       },
-      "instructions_md": "Open Ehrgeiz once so Android creates its app files folder. Put your US SLUS-00809 or Japanese SLPS-01750 .bin or .img disc image there or in a psx subfolder. For arcade, put arcade_eg3_main.exe, arcade_data.bin and the program file for your revision in an arcade subfolder: arcade_eg1_jpn.bin, arcade_eg2_v2.bin or arcade_eg3_usa.bin. Optional eg1vera.11s and eg1wave0.2 files provide arcade audio. Reopen Ehrgeiz and select your version. The arcade boot notice can take a while to clear. Access to Android/data may require a computer or ADB. Quest saves and loads inside Brand New Quest. USA and Japan keep separate virtual memory cards."
+      "instructions_md": "Open Ehrgeiz once. Put your original supported US SLUS-00809 or Japanese SLPS-01750 .bin or .img disc image, or complete matching arcade set, in the default app files folder or a nested subfolder. You can also open Options > Choose Game Folder to select a permitted local internal storage or SD-card folder, or choose Use Default Folder and Rescan Game Folder. Arcade sets require arcade_eg3_main.exe, arcade_data.bin and the program file for your revision (arcade_eg1_jpn.bin, arcade_eg2_v2.bin or arcade_eg3_usa.bin) together in one folder; optional eg1vera.11s and eg1wave0.2 provide arcade audio. The arcade boot notice can take a while to clear. Quest saves and loads inside Brand New Quest, with separate USA and Japan virtual cards. Changing game folder does not relocate saves. No original game files are included."
     }
   ]
 }

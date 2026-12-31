@@ -42,5 +42,5 @@
       "url": "https://killersheaven.com"
     }
   ],
-  "notes": "Original game files required. PlayStation USA/Japan and arcade EG1/EG2/EG3 supported; Quest save/load tested on Windows and Android 13, Linux desktop gameplay unverified."
+  "notes": "Original game files required. PlayStation USA/Japan and arcade EG1/EG2/EG3 supported; Quest save/load tested on Windows and Android 13. Android v0.2.0-alpha adds custom and nested game folders; Linux physical gameplay unverified."
 }
